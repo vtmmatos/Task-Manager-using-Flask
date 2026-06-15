@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: ['**']
 
+permissions:
+  contents: read
+  packages: write          # allow the CD jobs to push images to GHCR
+
 jobs:
   build:
     name: Tests, Bandit Security Scan
@@ -26,7 +30,17 @@ jobs:
         run: devcontainer up --workspace-folder .
 
       - name: Run tests inside devcontainer
-        run: devcontainer exec --workspace-folder . python -m pytest --cov-report=xml
+        run: devcontainer exec --workspace-folder . python -m pytest --cov-report=xml --junitxml=test-report.xml --html=test-report.html --self-contained-html
+
+      - name: Upload test & coverage reports
+        if: always()  # publish the report even when a test fails
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report
+          path: |
+            test-report.html
+            test-report.xml
+            coverage.xml
 
       - name: Run Bandit security scan
         # SAST for Python. Auto-loads the .bandit config (tests excluded) and
@@ -70,8 +84,7 @@ jobs:
     name: OWASP ZAP (DAST)
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      issues: write  # let the ZAP action open/update a GitHub issue with the findings
+      contents: read         # issue writing is disabled, so no issues:write needed
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -99,73 +112,44 @@ jobs:
       - name: ZAP Baseline Scan
         # Runs the ZAP CLI (zap-baseline.py) from the official ghcr.io/zaproxy/zaproxy
         # image against the running app (the action uses --network=host, so localhost works).
-        # fail_action=false: report findings (HTML/JSON/MD report uploaded as the "zap_scan"
-        # artifact + a GitHub issue) WITHOUT failing the build. Set it to true for a hard gate.
+        # fail_action=false: report findings (HTML/JSON/MD uploaded as the "zap_scan"
+        # artifact) WITHOUT failing the build. Set it to true for a hard gate.
+        # allow_issue_writing=false: this repo has Issues disabled, so skip issue creation
+        # (otherwise the action errors with HTTP 410 after a successful scan).
         uses: zaproxy/action-baseline@v0.15.0
         with:
           target: 'http://localhost:5000'
           fail_action: false
+          allow_issue_writing: false
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # ============================================================================
-  # Deployment jobs — one per environment, gated by the pushed branch.
-  # Each binds a GitHub Environment (repo Settings > Environments) which holds
-  # the environment-scoped secrets (SECRET_KEY, DATABASE_URI) and protection
-  # rules (e.g. required reviewers on `production`). Create those Environments
-  # in the repo settings before the first deploy. The deploy step itself is a
-  # placeholder — drop your real deploy command (build & push image, update the
-  # running service, etc.) where indicated.
+  # Continuous Delivery — one job per environment, gated by the pushed branch.
+  # Each calls the reusable deploy workflow (.github/workflows/deploy.yml), which
+  # builds the versioned image, pushes it to GHCR, and rolls it out. The
+  # environment binds GitHub Environment protection (e.g. a required reviewer on
+  # `production`) + the scoped secrets (SECRET_KEY, DATABASE_URI).
   # ============================================================================
   deploy-development:
-    name: Deploy to Development
     needs: [build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/development'
-    runs-on: ubuntu-latest
-    environment: development
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Deploy
-        env:
-          APP_ENV: development
-          SECRET_KEY: ${{ secrets.SECRET_KEY }}
-          DATABASE_URI: ${{ secrets.DATABASE_URI }}
-        run: |
-          echo "Deploying ${GITHUB_SHA::7} to DEVELOPMENT (APP_ENV=$APP_ENV)"
-          echo "TODO: replace with the real deploy command."
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: development
+    secrets: inherit
 
   deploy-staging:
-    name: Deploy to Staging
     needs: [build, dependency-check, zap-dast]
     if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
-    runs-on: ubuntu-latest
-    environment: staging
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Deploy
-        env:
-          APP_ENV: staging
-          SECRET_KEY: ${{ secrets.SECRET_KEY }}
-          DATABASE_URI: ${{ secrets.DATABASE_URI }}
-        run: |
-          echo "Deploying ${GITHUB_SHA::7} to STAGING (APP_ENV=$APP_ENV)"
-          echo "TODO: replace with the real deploy command."
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+    secrets: inherit
 
   deploy-production:
-    name: Deploy to Production
     needs: [build, dependency-check, zap-dast]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    environment: production
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Deploy
-        env:
-          APP_ENV: production
-          SECRET_KEY: ${{ secrets.SECRET_KEY }}
-          DATABASE_URI: ${{ secrets.DATABASE_URI }}
-        run: |
-          echo "Deploying ${GITHUB_SHA::7} to PRODUCTION (APP_ENV=$APP_ENV)"
-          echo "TODO: replace with the real deploy command."
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: production
+    secrets: inherit
